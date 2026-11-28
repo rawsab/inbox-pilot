@@ -23,9 +23,9 @@ import {
   reviewItems,
 } from "@inbox-pilot/db";
 import {
-  createGmailConnector,
-  decryptSecret,
+  connectorForAccount,
   type GmailMode,
+  type MicrosoftOAuthConfig,
 } from "@inbox-pilot/gmail";
 import { CATEGORY_DEFINITIONS, MockJevAdapter } from "@inbox-pilot/jev";
 import { extractCandidates, normalizeFromMime } from "@inbox-pilot/parser";
@@ -41,7 +41,9 @@ export async function processPendingJobs(opts: {
   db: Db;
   tokenEncryptionKey: string;
   gmailMode: GmailMode;
+  outlookMode?: GmailMode;
   google?: { clientId: string; clientSecret: string; redirectUri: string };
+  microsoft?: MicrosoftOAuthConfig;
   limit?: number;
 }): Promise<number> {
   const workerId = `worker-${randomUUID()}`;
@@ -86,7 +88,9 @@ export async function processPendingJobs(opts: {
         accountId: job.accountId,
         tokenEncryptionKey: opts.tokenEncryptionKey,
         gmailMode: opts.gmailMode,
+        outlookMode: opts.outlookMode ?? "mock",
         google: opts.google,
+        microsoft: opts.microsoft,
       });
       await opts.db
         .update(processingJobs)
@@ -115,7 +119,9 @@ async function evaluateOne(opts: {
   accountId: string;
   tokenEncryptionKey: string;
   gmailMode: GmailMode;
+  outlookMode: GmailMode;
   google?: { clientId: string; clientSecret: string; redirectUri: string };
+  microsoft?: MicrosoftOAuthConfig;
 }) {
   const { db } = opts;
   const [msg] = await db.select().from(messages).where(eq(messages.id, opts.messageId)).limit(1);
@@ -129,14 +135,22 @@ async function evaluateOne(opts: {
     .limit(1);
   if (!account) throw new Error("account_missing");
 
-  const refreshToken = account.encryptedRefreshToken
-    ? decryptSecret(account.encryptedRefreshToken, opts.tokenEncryptionKey)
-    : undefined;
-  const connector = createGmailConnector({
-    mode: opts.gmailMode,
-    refreshToken,
-    oauth: opts.google,
-  });
+  const connector = connectorForAccount(
+    account,
+    {
+      tokenEncryptionKey: opts.tokenEncryptionKey,
+      gmailMode: opts.gmailMode,
+      outlookMode: opts.outlookMode,
+      google: opts.google,
+      microsoft: opts.microsoft,
+    },
+    async (encryptedRefreshToken) => {
+      await db
+        .update(mailboxAccounts)
+        .set({ encryptedRefreshToken, updatedAt: new Date() })
+        .where(eq(mailboxAccounts.id, account.id));
+    },
+  );
 
   const fetched = await connector.getMessage(msg.gmailMessageId);
   if (!fetched) {

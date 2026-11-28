@@ -14,11 +14,12 @@ const tokenEncryptionKey =
   process.env.TOKEN_ENCRYPTION_KEY ??
   "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const gmailMode = (process.env.GMAIL_MODE === "live" ? "live" : "mock") as GmailMode;
+const outlookMode = (process.env.OUTLOOK_MODE === "live" ? "live" : "mock") as GmailMode;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function main() {
-  if (gmailMode === "mock") {
+  if (gmailMode === "mock" || outlookMode === "mock") {
     const fixturesDir = path.resolve(__dirname, "../../../fixtures/messages");
     try {
       setSharedMockMailbox(SyntheticMailbox.fromFixtureDir(fixturesDir, 200));
@@ -37,6 +38,7 @@ async function main() {
       stage: 2,
       status: "running",
       gmail_mode: gmailMode,
+      outlook_mode: outlookMode,
       timestamp: new Date().toISOString(),
     }),
   );
@@ -55,6 +57,18 @@ async function main() {
                 redirectUri:
                   process.env.GOOGLE_REDIRECT_URI ??
                   "http://localhost:3000/oauth/gmail/callback",
+              }
+            : undefined,
+        outlookMode,
+        microsoft:
+          process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
+            ? {
+                clientId: process.env.MICROSOFT_CLIENT_ID,
+                clientSecret: process.env.MICROSOFT_CLIENT_SECRET,
+                redirectUri:
+                  process.env.MICROSOFT_REDIRECT_URI ??
+                  "http://localhost:3000/oauth/outlook/callback",
+                tenant: process.env.MICROSOFT_TENANT ?? "common",
               }
             : undefined,
         limit: 20,

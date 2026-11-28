@@ -15,6 +15,7 @@ export default defineConfig({
       "/parser": "http://localhost:3000",
       "/internal": "http://localhost:3000",
       "/labels": "http://localhost:3000",
+      "/scans": "http://localhost:3000",
     },
   },
 });

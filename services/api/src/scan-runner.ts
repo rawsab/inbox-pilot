@@ -7,27 +7,58 @@ import {
   scans,
 } from "@inbox-pilot/db";
 import {
-  createGmailConnector,
-  decryptSecret,
+  connectorForAccount,
   dedupeMessageRefs,
   discoverHistorical,
   discoverIncremental,
-  type GmailMode,
   type ScanBoundary,
 } from "@inbox-pilot/gmail";
 import { and, desc, eq, sql } from "drizzle-orm";
-import { env } from "./env.js";
+import { env, googleOAuthConfig, microsoftOAuthConfig } from "./env.js";
 import { randomUUID } from "node:crypto";
 
 type Db = ReturnType<typeof createDb>["db"];
 
 const LEASE_MS = 120_000;
 
+/** Upper bound for a single backlog scan; larger backlogs can be run in passes. */
+export const MAX_BACKLOG_MESSAGES = 5000;
+
+export type ScanKind = "incremental" | "historical" | "reconcile" | "backlog";
+
+export type BacklogOptions = {
+  /** Newest N messages to process. */
+  maxMessages: number;
+  /** Only look this many days back; `null` = no date limit. */
+  maxDays: number | null;
+};
+
+/** Parse user/scheduler input into bounded backlog options. */
+export function parseBacklogOptions(input: {
+  max_messages?: unknown;
+  max_days?: unknown;
+}): BacklogOptions | { error: string } {
+  const maxMessages = Number(input.max_messages);
+  if (!Number.isInteger(maxMessages) || maxMessages < 1 || maxMessages > MAX_BACKLOG_MESSAGES) {
+    return { error: `max_messages must be an integer between 1 and ${MAX_BACKLOG_MESSAGES}` };
+  }
+  if (input.max_days === undefined || input.max_days === null || input.max_days === "") {
+    return { maxMessages, maxDays: null };
+  }
+  const maxDays = Number(input.max_days);
+  if (!Number.isInteger(maxDays) || maxDays < 1 || maxDays > 3650) {
+    return { error: "max_days must be an integer between 1 and 3650, or omitted" };
+  }
+  return { maxMessages, maxDays };
+}
+
 export async function runScan(opts: {
   db: Db;
   accountId: string;
   requestId: string;
-  kind?: "incremental" | "historical" | "reconcile";
+  kind?: ScanKind;
+  /** Required when kind is "backlog". */
+  backlog?: BacklogOptions;
 }): Promise<{
   scanId: string;
   status: string;
@@ -36,6 +67,9 @@ export async function runScan(opts: {
 }> {
   const { db, accountId, requestId } = opts;
   const kind = opts.kind ?? "incremental";
+  if (kind === "backlog" && !opts.backlog) {
+    throw new Error("backlog_options_required");
+  }
 
   const existing = await db
     .select()
@@ -89,21 +123,22 @@ export async function runScan(opts: {
 
   try {
     const cfg = env();
-    const refreshToken = account.encryptedRefreshToken
-      ? decryptSecret(account.encryptedRefreshToken, cfg.tokenEncryptionKey)
-      : undefined;
-    const connector = createGmailConnector({
-      mode: cfg.gmailMode as GmailMode,
-      refreshToken,
-      oauth:
-        cfg.googleClientId && cfg.googleClientSecret
-          ? {
-              clientId: cfg.googleClientId,
-              clientSecret: cfg.googleClientSecret,
-              redirectUri: cfg.googleRedirectUri,
-            }
-          : undefined,
-    });
+    const connector = connectorForAccount(
+      account,
+      {
+        tokenEncryptionKey: cfg.tokenEncryptionKey,
+        gmailMode: cfg.gmailMode,
+        outlookMode: cfg.outlookMode,
+        google: googleOAuthConfig(cfg),
+        microsoft: microsoftOAuthConfig(cfg),
+      },
+      async (encryptedRefreshToken) => {
+        await db
+          .update(mailboxAccounts)
+          .set({ encryptedRefreshToken, updatedAt: new Date() })
+          .where(eq(mailboxAccounts.id, accountId));
+      },
+    );
 
     const boundary = (account.scanBoundary ?? {
       kind: "new_only",
@@ -114,7 +149,13 @@ export async function runScan(opts: {
     let discovered;
     let coverageGap = false;
 
-    if (
+    if (kind === "backlog") {
+      discovered = await discoverHistorical(connector, {
+        kind: "historical",
+        maxDays: opts.backlog!.maxDays,
+        maxMessages: opts.backlog!.maxMessages,
+      });
+    } else if (
       kind === "historical" ||
       kind === "reconcile" ||
       !account.historyId ||
@@ -168,11 +209,16 @@ export async function runScan(opts: {
       }
     }
 
-    // Advance cursor only after discovered IDs are committed.
+    // Advance cursor only after discovered IDs are committed. A backlog scan
+    // only looks backwards, so it must not move an existing incremental cursor
+    // past mail the cursor has not delivered yet.
+    const keepCursor = kind === "backlog" && Boolean(account.historyId);
     await db
       .update(mailboxAccounts)
       .set({
-        historyId: discovered.newHistoryId ?? account.historyId,
+        historyId: keepCursor
+          ? account.historyId
+          : (discovered.newHistoryId ?? account.historyId),
         cursorHealth: coverageGap ? "coverage_gap" : "healthy",
         coverageGapFrom: coverageGap ? new Date() : account.coverageGapFrom,
         coverageGapTo: coverageGap ? new Date() : account.coverageGapTo,
@@ -241,6 +287,7 @@ export async function getScanStatus(db: Db, accountId: string) {
     account: account
       ? {
           id: account.id,
+          provider: account.provider,
           gmailIdentity: account.gmailIdentity,
           mode: account.mode,
           paused: Boolean(account.pausedAt),

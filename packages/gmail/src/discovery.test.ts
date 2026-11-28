@@ -22,6 +22,28 @@ describe("discovery", () => {
     expect(new Set(ids).size).toBe(200);
   });
 
+  it("passes a date filter by default and none when maxDays is null", async () => {
+    const box = new SyntheticMailbox(
+      [{ id: "b", subject: "Hi", body: "Hello", from: "a@b.test" }],
+      { replicateTo: 3 },
+    );
+    const seen: (number | undefined)[] = [];
+    const original = box.listMessages.bind(box);
+    box.listMessages = (opts) => {
+      seen.push(opts.afterEpochSeconds);
+      return original(opts);
+    };
+    await discoverHistorical(box, { kind: "historical", maxMessages: 2 });
+    const backlog = await discoverHistorical(box, {
+      kind: "historical",
+      maxDays: null,
+      maxMessages: 2,
+    });
+    expect(seen[0]).toBeTypeOf("number");
+    expect(seen[1]).toBeUndefined();
+    expect(backlog.messages).toHaveLength(2);
+  });
+
   it("dedupes overlapping refs", () => {
     const a = {
       gmailMessageId: "m1",
