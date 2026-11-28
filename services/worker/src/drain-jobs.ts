@@ -1,3 +1,4 @@
+import "./load-env.js";
 import { createDb } from "@inbox-pilot/db";
 import { setSharedMockMailbox, SyntheticMailbox } from "@inbox-pilot/gmail";
 import path from "node:path";

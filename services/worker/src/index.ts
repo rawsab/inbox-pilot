@@ -1,3 +1,4 @@
+import "./load-env.js";
 import { createDb, createSqlClient } from "@inbox-pilot/db";
 import {
   setSharedMockMailbox,
@@ -6,6 +7,7 @@ import {
 } from "@inbox-pilot/gmail";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { selectJevAdapter } from "@inbox-pilot/jev";
 import { processPendingJobs } from "./evaluate-job.js";
 
 const databaseUrl =
@@ -31,6 +33,7 @@ async function main() {
   const sql = createSqlClient(databaseUrl);
   await sql`select 1`;
   const { db, end } = createDb(databaseUrl);
+  const jev = selectJevAdapter();
 
   console.log(
     JSON.stringify({
@@ -39,6 +42,7 @@ async function main() {
       status: "running",
       gmail_mode: gmailMode,
       outlook_mode: outlookMode,
+      jev: { live: jev.live, model: jev.model, reason: jev.reason },
       timestamp: new Date().toISOString(),
     }),
   );
@@ -60,6 +64,7 @@ async function main() {
               }
             : undefined,
         outlookMode,
+        jev: jev.adapter,
         microsoft:
           process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
             ? {
