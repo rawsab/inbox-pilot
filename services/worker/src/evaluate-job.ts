@@ -3,12 +3,16 @@ import {
   AccountMode,
   ActionKind,
   ADAPTER_VERSION,
+  type ClassifyAndVerifyAdapter,
+  type ClassifyAndVerifyOutput,
+  PrimaryCategory,
   MessageState,
   POLICY_VERSION,
   PolicyOutcome,
   PROMPT_VERSION,
   ReviewStatus,
   SCHEMA_VERSION,
+  ScoreKind,
 } from "@inbox-pilot/contracts";
 import {
   actionIntents,
@@ -23,11 +27,11 @@ import {
   reviewItems,
 } from "@inbox-pilot/db";
 import {
-  createGmailConnector,
-  decryptSecret,
+  connectorForAccount,
   type GmailMode,
+  type MicrosoftOAuthConfig,
 } from "@inbox-pilot/gmail";
-import { CATEGORY_DEFINITIONS, MockJevAdapter } from "@inbox-pilot/jev";
+import { CATEGORY_DEFINITIONS, MockJevAdapter, SystemOneError } from "@inbox-pilot/jev";
 import { extractCandidates, normalizeFromMime } from "@inbox-pilot/parser";
 import { evaluatePolicy } from "@inbox-pilot/policy";
 import { and, eq, lt, or } from "drizzle-orm";
@@ -37,13 +41,28 @@ type Db = ReturnType<typeof createDb>["db"];
 
 const LEASE_MS = 60_000;
 
+/** Jev attempts per message before it is sent to review as jev_unavailable. */
+export const MAX_JEV_ATTEMPTS = 5;
+
+/** Raised when Jev rejects our credentials; the worker stops the batch. */
+export class JevAuthError extends Error {
+  constructor() {
+    super("jev_auth_failed: check TYPESAFE_API_KEY");
+  }
+}
+
 export async function processPendingJobs(opts: {
   db: Db;
   tokenEncryptionKey: string;
   gmailMode: GmailMode;
+  outlookMode?: GmailMode;
   google?: { clientId: string; clientSecret: string; redirectUri: string };
+  microsoft?: MicrosoftOAuthConfig;
+  /** Classifier; defaults to the deterministic mock. */
+  jev?: ClassifyAndVerifyAdapter;
   limit?: number;
 }): Promise<number> {
+  const jev = opts.jev ?? new MockJevAdapter();
   const workerId = `worker-${randomUUID()}`;
   const now = new Date();
   const jobs = await opts.db
@@ -82,11 +101,15 @@ export async function processPendingJobs(opts: {
       await evaluateOne({
         db: opts.db,
         jobId: job.id,
+        attempt: leased.attempts,
+        jev,
         messageId: job.messageId,
         accountId: job.accountId,
         tokenEncryptionKey: opts.tokenEncryptionKey,
         gmailMode: opts.gmailMode,
+        outlookMode: opts.outlookMode ?? "mock",
         google: opts.google,
+        microsoft: opts.microsoft,
       });
       await opts.db
         .update(processingJobs)
@@ -94,15 +117,19 @@ export async function processPendingJobs(opts: {
         .where(eq(processingJobs.id, job.id));
       processed += 1;
     } catch (err) {
+      const authFailed = err instanceof JevAuthError;
       await opts.db
         .update(processingJobs)
         .set({
           status: "pending",
           lastError: err instanceof Error ? err.message : String(err),
           leaseExpiresAt: null,
+          // An auth failure is ours, not the message's: don't spend its attempt budget.
+          attempts: authFailed ? job.attempts : leased.attempts,
           updatedAt: new Date(),
         })
         .where(eq(processingJobs.id, job.id));
+      if (authFailed) throw err;
     }
   }
   return processed;
@@ -111,11 +138,15 @@ export async function processPendingJobs(opts: {
 async function evaluateOne(opts: {
   db: Db;
   jobId: string;
+  attempt: number;
+  jev: ClassifyAndVerifyAdapter;
   messageId: string;
   accountId: string;
   tokenEncryptionKey: string;
   gmailMode: GmailMode;
+  outlookMode: GmailMode;
   google?: { clientId: string; clientSecret: string; redirectUri: string };
+  microsoft?: MicrosoftOAuthConfig;
 }) {
   const { db } = opts;
   const [msg] = await db.select().from(messages).where(eq(messages.id, opts.messageId)).limit(1);
@@ -129,14 +160,22 @@ async function evaluateOne(opts: {
     .limit(1);
   if (!account) throw new Error("account_missing");
 
-  const refreshToken = account.encryptedRefreshToken
-    ? decryptSecret(account.encryptedRefreshToken, opts.tokenEncryptionKey)
-    : undefined;
-  const connector = createGmailConnector({
-    mode: opts.gmailMode,
-    refreshToken,
-    oauth: opts.google,
-  });
+  const connector = connectorForAccount(
+    account,
+    {
+      tokenEncryptionKey: opts.tokenEncryptionKey,
+      gmailMode: opts.gmailMode,
+      outlookMode: opts.outlookMode,
+      google: opts.google,
+      microsoft: opts.microsoft,
+    },
+    async (encryptedRefreshToken) => {
+      await db
+        .update(mailboxAccounts)
+        .set({ encryptedRefreshToken, updatedAt: new Date() })
+        .where(eq(mailboxAccounts.id, account.id));
+    },
+  );
 
   const fetched = await connector.getMessage(msg.gmailMessageId);
   if (!fetched) {
@@ -186,9 +225,10 @@ async function evaluateOne(opts: {
     });
   }
 
-  // Stage 2: mock Jev still; Stage 3 swaps in live adapter behind the same contract.
-  const jev = new MockJevAdapter();
-  const judgment = await jev.classifyAndVerify({
+  let judgment: ClassifyAndVerifyOutput;
+  let adapterFailed = false;
+  try {
+    judgment = await opts.jev.classifyAndVerify({
     request_id: randomUUID(),
     account_id: opts.accountId,
     normalized_content_hash: normalized.normalizedHash,
@@ -204,7 +244,21 @@ async function evaluateOne(opts: {
     category_definitions: CATEGORY_DEFINITIONS,
     candidates: extracted,
     truncation_forced_review: normalized.truncationForcedReview,
-  });
+    });
+  } catch (err) {
+    if (err instanceof SystemOneError && err.isAuth) throw new JevAuthError();
+    // Let the job retry until the budget is spent, then route to review.
+    if (opts.attempt < MAX_JEV_ATTEMPTS) throw err;
+    adapterFailed = true;
+    judgment = {
+      primary_category: PrimaryCategory.UNKNOWN,
+      evidence_spans: [],
+      ambiguity_flags: [],
+      candidate_verdicts: [],
+      raw_score: null,
+      score_kind: ScoreKind.NONE,
+    };
+  }
 
   const candidateHash = createHash("sha256")
     .update(extracted.map((c) => c.candidate_id).sort().join(","))
@@ -217,7 +271,7 @@ async function evaluateOne(opts: {
       inputHash: normalized.normalizedHash,
       candidateHash,
       adapterVersion: ADAPTER_VERSION,
-      providerModel: judgment.provider_model ?? "mock-jev",
+      providerModel: judgment.provider_model ?? (adapterFailed ? null : "mock-jev"),
       promptVersion: PROMPT_VERSION,
       schemaVersion: SCHEMA_VERSION,
       scoreKind: judgment.score_kind,
@@ -226,7 +280,7 @@ async function evaluateOne(opts: {
       ambiguityFlags: judgment.ambiguity_flags,
       latencyMs: judgment.latency_ms ?? null,
       usage: judgment.usage ?? null,
-      outcome: "ok",
+      outcome: adapterFailed ? "adapter_failed" : "ok",
     })
     .returning();
 
@@ -242,6 +296,8 @@ async function evaluateOne(opts: {
     calibratedScore: null,
     releasedAutoClasses: new Set(),
     truncationForcedReview: normalized.truncationForcedReview,
+    adapterFailed,
+    retryBudgetExceeded: adapterFailed,
   });
 
   const existingDecisions = await db
@@ -313,6 +369,7 @@ async function evaluateOne(opts: {
       outcome: decision.outcome,
       category: decision.category,
       dry_run: account.mode !== AccountMode.LABELING,
+      jev_model: judgment.provider_model ?? null,
       stage: 2,
     },
   });

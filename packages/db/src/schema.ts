@@ -32,6 +32,8 @@ export const mailboxAccounts = pgTable(
     ownerId: uuid("owner_id")
       .notNull()
       .references(() => owners.id),
+    /** "gmail" | "outlook". Provider-specific ids still live in gmail_* columns. */
+    provider: text("provider").notNull().default("gmail"),
     gmailIdentity: text("gmail_identity").notNull(),
     encryptedRefreshToken: text("encrypted_refresh_token"),
     mode: text("mode").notNull().default("dry_run"),
@@ -53,7 +55,13 @@ export const mailboxAccounts = pgTable(
     createdAt: utcTimestamp("created_at").$defaultFn(() => new Date()),
     updatedAt: utcTimestamp("updated_at").$defaultFn(() => new Date()),
   },
-  (t) => [uniqueIndex("mailbox_accounts_owner_gmail_uidx").on(t.ownerId, t.gmailIdentity)],
+  (t) => [
+    uniqueIndex("mailbox_accounts_owner_provider_identity_uidx").on(
+      t.ownerId,
+      t.provider,
+      t.gmailIdentity,
+    ),
+  ],
 );
 
 export const messages = pgTable(
@@ -269,6 +277,7 @@ export const ownerSessions = pgTable("owner_sessions", {
 export const oauthStates = pgTable("oauth_states", {
   id: uuid("id").defaultRandom().primaryKey(),
   state: text("state").notNull().unique(),
+  provider: text("provider").notNull().default("gmail"),
   codeVerifier: text("code_verifier").notNull(),
   ownerId: uuid("owner_id")
     .notNull()

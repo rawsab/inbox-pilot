@@ -2,7 +2,8 @@ import type { DiscoveredMessageRef, GmailConnector } from "./types.js";
 
 export type ScanBoundary = {
   kind: "new_only" | "historical";
-  maxDays?: number;
+  /** Days to look back for historical scans; `null` means no date limit. */
+  maxDays?: number | null;
   maxMessages?: number;
   startedAt?: string;
 };
@@ -28,8 +29,9 @@ export async function discoverHistorical(
   boundary: ScanBoundary,
 ): Promise<DiscoveryResult> {
   const maxMessages = boundary.maxMessages ?? 2000;
-  const maxDays = boundary.maxDays ?? 30;
-  const afterEpochSeconds = Math.floor((Date.now() - maxDays * 86_400_000) / 1000);
+  const maxDays = boundary.maxDays === null ? null : (boundary.maxDays ?? 30);
+  const afterEpochSeconds =
+    maxDays === null ? undefined : Math.floor((Date.now() - maxDays * 86_400_000) / 1000);
   const messages: DiscoveredMessageRef[] = [];
   let pageToken: string | undefined;
   let pages = 0;

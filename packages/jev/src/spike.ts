@@ -18,7 +18,7 @@ async function main() {
   }
 
   const baseUrl = process.env.TYPESAFE_BASE_URL ?? "https://api.typesafe.ai";
-  const model = process.env.TYPESAFE_MODEL ?? "jev-1.13.0";
+  const model = process.env.TYPESAFE_MODEL ?? "jev-latest";
   const client = new SystemOneClient({ apiKey, baseUrl });
 
   const syntheticState = {
@@ -58,16 +58,16 @@ async function main() {
         category: {
           type: "choice",
           instructions: "Pick the single best recruiting category for this email.",
-          options: [
-            "application_confirmation",
-            "rejection",
-            "interview",
-            "offer",
-            "update",
-            "newsletter",
-            "not_recruiting",
-            "unknown",
-          ],
+          criteria: {
+            application_confirmation: null,
+            rejection: null,
+            interview: null,
+            offer: null,
+            update: null,
+            newsletter: null,
+            not_recruiting: null,
+            unknown: null,
+          },
         },
       },
     });
